@@ -42,6 +42,68 @@ type Env = {
 	WORKFLOW_STORAGE?: Fetcher;
 };
 
+type SerializedWorkflowError = {
+	name: string;
+	message: string;
+};
+
+type WorkflowRollbackStatus = {
+	outcome: "complete" | "failed";
+	error: SerializedWorkflowError | null;
+};
+
+function isSerializedWorkflowError(
+	value: unknown
+): value is SerializedWorkflowError {
+	if (typeof value !== "object" || value === null) {
+		return false;
+	}
+	const error = value as Partial<SerializedWorkflowError>;
+	return typeof error.name === "string" && typeof error.message === "string";
+}
+
+function readRollbackStatus(logs: EngineLogs): WorkflowRollbackStatus | null {
+	const reversedLogs = [...logs.logs].reverse();
+	const rollbackTerminal = reversedLogs.find(
+		(log) =>
+			log.event === InstanceEvent.ROLLBACK_COMPLETE ||
+			log.event === InstanceEvent.ROLLBACK_FAILED
+	);
+	if (rollbackTerminal === undefined) {
+		return null;
+	}
+	if (rollbackTerminal.event === InstanceEvent.ROLLBACK_COMPLETE) {
+		return { outcome: "complete", error: null };
+	}
+
+	if (isSerializedWorkflowError(rollbackTerminal.metadata.error)) {
+		return { outcome: "failed", error: rollbackTerminal.metadata.error };
+	}
+
+	// Instances persisted before ROLLBACK_FAILED recorded its error only have
+	// the step/attempt failure logs to reconstruct it from.
+	const stepFailure = reversedLogs.find(
+		(log) => log.event === InstanceEvent.ROLLBACK_STEP_FAILURE
+	);
+	if (isSerializedWorkflowError(stepFailure?.metadata.error)) {
+		return { outcome: "failed", error: stepFailure.metadata.error };
+	}
+
+	if (stepFailure?.group !== undefined && stepFailure.group !== null) {
+		const attemptFailure = reversedLogs.find(
+			(log) =>
+				log.event === InstanceEvent.ROLLBACK_ATTEMPT_FAILURE &&
+				log.group === stepFailure.group &&
+				isSerializedWorkflowError(log.metadata.error)
+		);
+		if (attemptFailure !== undefined) {
+			return { outcome: "failed", error: attemptFailure.metadata.error };
+		}
+	}
+
+	return { outcome: "failed", error: null };
+}
+
 const STORAGE_DELETE_RETRY_INTERVAL_MS = 50;
 const STORAGE_DELETE_RETRY_BUDGET_MS = 2_000;
 const STORAGE_DELETE_MAX_RETRIES =
@@ -1072,7 +1134,10 @@ export class WorkflowHandle extends RpcTarget implements WorkflowInstance {
 	}
 
 	public async status(): Promise<
-		InstanceStatus & { __LOCAL_DEV_STEP_OUTPUTS: unknown[] }
+		InstanceStatus & {
+			__LOCAL_DEV_STEP_OUTPUTS: unknown[];
+			rollback: WorkflowRollbackStatus | null;
+		}
 	> {
 		// Both getStatus() and readLogs() must use the same fresh stub.
 		// After pause/restart/terminate aborts the DO, the stub goes stale
@@ -1119,12 +1184,14 @@ export class WorkflowHandle extends RpcTarget implements WorkflowInstance {
 		const workflowError = logs.logs.find(
 			(log) => log.event === InstanceEvent.WORKFLOW_FAILURE
 		)?.metadata.error;
+		const rollback = readRollbackStatus(logs);
 
 		return {
 			status: instanceStatusName(result.status),
 			__LOCAL_DEV_STEP_OUTPUTS: stepOutputs,
 			output: workflowOutput,
 			error: workflowError,
+			rollback,
 		};
 	}
 

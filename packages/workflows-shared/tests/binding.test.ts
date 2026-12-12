@@ -1538,6 +1538,7 @@ describe("WorkflowHandle", () => {
 			expect(status.status).toBe("complete");
 			expect(status.output).toEqual(expectedOutput);
 			expect(status.error).toBeUndefined();
+			expect(status.rollback).toBeNull();
 		});
 
 		it("should return errored status and error for a failed workflow", async ({
@@ -1561,6 +1562,68 @@ describe("WorkflowHandle", () => {
 			expect(status.error).toBeDefined();
 			expect(status.error?.message).toBe("Workflow failed intentionally");
 			expect(status.output).toBeNull();
+		});
+
+		it("should include a completed rollback outcome in status", async ({
+			expect,
+		}) => {
+			const id = uniqueId();
+			const binding = createBinding();
+			const engineStub = env.ENGINE.get(env.ENGINE.idFromName(id));
+
+			setTestWorkflowCallback(async (_event, step) => {
+				// @ts-expect-error -- rollback options are not in workers-types yet
+				await step.do("reserve", async () => "reservation-1", {
+					rollback: async () => {},
+				});
+				throw new Error("charge rejected");
+			});
+
+			await binding.create({ id });
+			await waitUntilLogEvent(engineStub, InstanceEvent.WORKFLOW_FAILURE);
+
+			const instance = await binding.get(id);
+			const status = await instance.status();
+
+			expect(status.status).toBe("errored");
+			expect(status).toMatchObject({
+				rollback: { outcome: "complete", error: null },
+			});
+		});
+
+		it("should include a failed rollback outcome and error in status", async ({
+			expect,
+		}) => {
+			const id = uniqueId();
+			const binding = createBinding();
+			const engineStub = env.ENGINE.get(env.ENGINE.idFromName(id));
+
+			setTestWorkflowCallback(async (_event, step) => {
+				// @ts-expect-error -- rollback options are not in workers-types yet
+				await step.do("reserve", async () => "reservation-1", {
+					rollback: async () => {
+						throw new Error("release failed");
+					},
+					rollbackConfig: {
+						retries: { limit: 0, delay: 0, backoff: "constant" },
+					},
+				});
+				throw new Error("charge rejected");
+			});
+
+			await binding.create({ id });
+			await waitUntilLogEvent(engineStub, InstanceEvent.WORKFLOW_FAILURE);
+
+			const instance = await binding.get(id);
+			const status = await instance.status();
+
+			expect(status.status).toBe("errored");
+			expect(status).toMatchObject({
+				rollback: {
+					outcome: "failed",
+					error: { name: "Error", message: "release failed" },
+				},
+			});
 		});
 
 		it("should return step outputs in __LOCAL_DEV_STEP_OUTPUTS", async ({

@@ -35,7 +35,7 @@ export class MyWorkflow extends WorkflowEntrypoint {
   };`;
 
 const COMPLETE_STATUS =
-	'{"status":"complete","__LOCAL_DEV_STEP_OUTPUTS":["yes you are"],"output":"I\'m a output string"}';
+	'{"status":"complete","__LOCAL_DEV_STEP_OUTPUTS":["yes you are"],"output":"I\'m a output string","rollback":null}';
 
 // Requests WORKFLOW_SCRIPT until the instance it creates reports that it is complete, or until
 // `timeoutMs` passes, and returns the last status. The first request returns the status as soon as

@@ -9,6 +9,26 @@ type UserErrorField = {
 	isUserError?: boolean;
 };
 
+type SerializedError = {
+	name: string;
+	message: string;
+};
+
+function serializeError(error: unknown): SerializedError {
+	if (
+		typeof error === "object" &&
+		error !== null &&
+		typeof (error as Partial<Error>).name === "string" &&
+		typeof (error as Partial<Error>).message === "string"
+	) {
+		return {
+			name: (error as Error).name,
+			message: (error as Error).message,
+		};
+	}
+	return { name: "Error", message: String(error) };
+}
+
 // `:` can't appear in user-step cacheKeys (sha1-hex + `-` only).
 export const ROLLBACK_CACHE_KEY_PREFIX = "rollback:";
 
@@ -155,20 +175,22 @@ export async function executeRollbacks(
 
 	let allSucceeded = true;
 	let completed = 0;
+	let failureError: SerializedError | null = null;
 
 	try {
 		for (const step of eligibleSteps) {
 			const entry = engine.rollbackRegistry.get(step.cacheKey);
 			if (entry === undefined) {
+				failureError = {
+					name: "RollbackMissing",
+					message: "Rollback function not available in registry",
+				};
 				engine.writeLog(
 					InstanceEvent.ROLLBACK_STEP_FAILURE,
 					step.cacheKey,
 					step.target,
 					{
-						error: {
-							name: "RollbackMissing",
-							message: "Rollback function not available in registry",
-						},
+						error: failureError,
 					}
 				);
 				allSucceeded = false;
@@ -186,8 +208,9 @@ export async function executeRollbacks(
 					});
 				});
 				completed++;
-			} catch {
+			} catch (error) {
 				// Context.do already wrote ROLLBACK_STEP_FAILURE; halt the chain.
+				failureError = serializeError(error);
 				allSucceeded = false;
 				break;
 			} finally {
@@ -205,7 +228,11 @@ export async function executeRollbacks(
 			: InstanceEvent.ROLLBACK_FAILED,
 		null,
 		null,
-		{ totalSteps: eligibleSteps.length, completedSteps: completed }
+		{
+			totalSteps: eligibleSteps.length,
+			completedSteps: completed,
+			...(allSucceeded ? {} : { error: failureError }),
+		}
 	);
 	return { ranAny: completed > 0, allSucceeded };
 }
